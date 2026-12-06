@@ -69,6 +69,11 @@ export const useReviewedStore = defineStore('reviewed', () => {
     return null
   }
 
+  // Ids kept (keep, favorite, add to album) on this device, e.g. to tag them in Immich
+  function keptIds(): string[] {
+    return Array.from(kept.value)
+  }
+
   function markReviewed(id: string, decision: ReviewDecision) {
     if (!id) return
     if (decision === 'keep') {
@@ -114,6 +119,7 @@ export const useReviewedStore = defineStore('reviewed', () => {
   return {
     isReviewed,
     getDecision,
+    keptIds,
     markReviewed,
     unmarkReviewed,
     resetReviewed,

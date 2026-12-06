@@ -3,12 +3,17 @@ import { useAuthStore } from '@/stores/auth'
 import { useUiStore } from '@/stores/ui'
 import { usePreferencesStore } from '@/stores/preferences'
 import { useReviewedStore } from '@/stores/reviewed'
+import { supportsStructuredFilter, unreviewedFilter } from '@/utils/reviewedFilter'
 import type {
+  BulkIdResponse,
   ImmichAsset,
   ImmichAlbum,
+  ImmichTag,
   MetadataSearchRequest,
   MetadataSearchResponse,
   RandomSearchRequest,
+  SearchFilter,
+  ServerVersion,
 } from '@/types/immich'
 
 export function useImmich() {
@@ -26,6 +31,7 @@ export function useImmich() {
   const CHRONO_PAGE_SIZE = 50
   const RANDOM_BATCH_SIZE = 5
   const RANDOM_MAX_ATTEMPTS = 20
+  const TAG_BATCH_SIZE = 500
 
   const albumsCache = ref<ImmichAlbum[] | null>(null)
   // Albums that contain an asset (#20), by asset id; requests in flight are shared
@@ -37,14 +43,32 @@ export function useImmich() {
   const chronologicalQueue = ref<ImmichAsset[]>([])
   // Next page to request; null once the last page has been loaded
   const chronologicalPage = ref<number | null>(1)
+  // Cursor for the next page when the structured filter is used (Immich v3.2+)
+  let chronologicalCursor: string | undefined
   let chronologicalRequest: Promise<void> | null = null
   // Bumped on every reset so responses from a previous flow are dropped
   let reviewFlowGeneration = 0
+
+  // null until GET /server/version answered; requests in flight are shared
+  const serverVersion = ref<ServerVersion | null>(null)
+  let serverVersionRequest: Promise<ServerVersion | null> | null = null
+  const supportsReviewedFilter = computed(() => supportsStructuredFilter(serverVersion.value))
+  let warnedUnsupportedFilter = false
+
+  // Reviewed tag ids by tag value (null: looked up, doesn't exist yet)
+  const reviewedTagIds = new Map<string, string | null>()
+  const reviewedTagRequests = new Map<string, Promise<string>>()
+  // Tag id the "Not reviewed" filter of the current review flow excludes
+  let flowTagId: { generation: number; request: Promise<string | null> } | null = null
+  // Tag requests run one after another, so an undo never overtakes the tagging it reverts
+  let tagQueue: Promise<unknown> = Promise.resolve()
 
   type ReviewAction = {
     asset: ImmichAsset
     type: 'keep' | 'delete' | 'keepToAlbum'
     albumName?: string
+    // Id of the reviewed tag if this action added it (null: tag off, already tagged, or failed)
+    tagged?: Promise<string | null>
   }
 
   const actionHistory = ref<ReviewAction[]>([])
@@ -59,14 +83,17 @@ export function useImmich() {
     reviewFlowGeneration++
     chronologicalQueue.value = []
     chronologicalPage.value = 1
+    chronologicalCursor = undefined
     chronologicalRequest = null
+    flowTagId = null
     nextAsset.value = null
     pendingAssets.value = []
     actionHistory.value = []
     deleteConfirmation.value = null
   }
 
-  // Album filter from the settings (#20), same fields for random and metadata search
+  // Album filter from the settings (#20), same fields for random and metadata search.
+  // "Not reviewed" uses the structured filter instead (see resolveSearchFilter).
   function applyAlbumFilter(body: RandomSearchRequest | MetadataSearchRequest) {
     const filter = preferencesStore.albumFilter
     if (filter.type === 'not-in-album') {
@@ -81,6 +108,11 @@ export function useImmich() {
     () => {
       albumsCache.value = null
       assetAlbums.value = {}
+      serverVersion.value = null
+      serverVersionRequest = null
+      warnedUnsupportedFilter = false
+      reviewedTagIds.clear()
+      reviewedTagRequests.clear()
       resetReviewFlow()
     }
   )
@@ -179,6 +211,190 @@ export function useImmich() {
     }
   }
 
+  // Server version, or null if it could not be loaded (then treated as too old for the structured filter)
+  function ensureServerVersion(): Promise<ServerVersion | null> {
+    if (serverVersion.value) return Promise.resolve(serverVersion.value)
+    if (serverVersionRequest) return serverVersionRequest
+
+    const request: Promise<ServerVersion | null> = apiRequest<ServerVersion>('/server/version')
+      .then((version) => {
+        if (typeof version?.major !== 'number' || typeof version?.minor !== 'number') return null
+        if (serverVersionRequest === request) serverVersion.value = version
+        return version
+      })
+      .catch((e) => {
+        console.warn('Failed to load the Immich server version:', e)
+        return null
+      })
+      .finally(() => {
+        if (serverVersionRequest === request) serverVersionRequest = null
+      })
+    serverVersionRequest = request
+    return request
+  }
+
+  function reviewedTagName(): string {
+    return preferencesStore.reviewedTag.name
+  }
+
+  // Id of the existing reviewed tag (GET /tags, needs tag.read), null if missing or not readable
+  async function lookupReviewedTagId(): Promise<string | null> {
+    const name = reviewedTagName()
+    const known = reviewedTagIds.get(name)
+    if (known !== undefined) return known
+    try {
+      const tags = await apiRequest<ImmichTag[]>('/tags')
+      const tag = Array.isArray(tags) ? tags.find((item) => item.value === name) : undefined
+      // Don't overwrite an id that a concurrent upsert found
+      if (!reviewedTagIds.get(name)) reviewedTagIds.set(name, tag?.id ?? null)
+      return reviewedTagIds.get(name) ?? null
+    } catch (e) {
+      console.warn(`Could not look up the "${name}" tag, so "Not reviewed" does not exclude tagged photos:`, e)
+      return null
+    }
+  }
+
+  // Id of the reviewed tag, created if missing (PUT /tags is an upsert, needs tag.create)
+  function ensureReviewedTag(): Promise<string> {
+    const name = reviewedTagName()
+    const known = reviewedTagIds.get(name)
+    if (known) return Promise.resolve(known)
+    const inFlight = reviewedTagRequests.get(name)
+    if (inFlight) return inFlight
+
+    const request = apiRequest<ImmichTag[]>('/tags', {
+      method: 'PUT',
+      body: JSON.stringify({ tags: [name] }),
+    })
+      .then((tags) => {
+        const list = Array.isArray(tags) ? tags : []
+        const tag = list.find((item) => item.value === name) ?? list[0]
+        if (!tag?.id) throw new Error(`Immich did not return the "${name}" tag`)
+        reviewedTagIds.set(name, tag.id)
+        return tag.id
+      })
+      .finally(() => reviewedTagRequests.delete(name))
+    reviewedTagRequests.set(name, request)
+    return request
+  }
+
+  function enqueueTagRequest<T>(task: () => Promise<T>): Promise<T> {
+    const result = tagQueue.then(task)
+    tagQueue = result.catch(() => {})
+    return result
+  }
+
+  function describeBulkError(result: BulkIdResponse): string {
+    if (result.error === 'no_permission') return 'no permission for this asset'
+    if (result.error === 'not_found') return 'asset not found'
+    return result.error || 'unknown error'
+  }
+
+  // Tags a reviewed asset if the setting is on. Resolves to the tag id if this call added the tag,
+  // null if the asset already had it or tagging failed (reported as a toast, the review still counts).
+  function tagReviewedAsset(asset: ImmichAsset): Promise<string | null> | undefined {
+    if (!preferencesStore.reviewedTag.enabled) return undefined
+    const name = reviewedTagName()
+    return enqueueTagRequest(async () => {
+      const tagId = await ensureReviewedTag()
+      const results = await apiRequest<BulkIdResponse[]>(`/tags/${tagId}/assets`, {
+        method: 'PUT',
+        body: JSON.stringify({ ids: [asset.id] }),
+      })
+      const result = Array.isArray(results) ? results.find((item) => item.id === asset.id) : undefined
+      if (!result || result.success) return tagId
+      if (result.error === 'duplicate') return null
+      throw new Error(describeBulkError(result))
+    }).catch((e) => {
+      console.error('Failed to add the reviewed tag:', e)
+      uiStore.toast(`Could not add the "${name}" tag: ${e instanceof Error ? e.message : e}`, 'error', 4000)
+      return null
+    })
+  }
+
+  // Undo: remove the tag again, but only if the undone action added it
+  function untagReviewedAsset(action: ReviewAction): void {
+    const tagged = action.tagged
+    if (!tagged) return
+    enqueueTagRequest(async () => {
+      const tagId = await tagged
+      if (!tagId) return
+      await apiRequest(`/tags/${tagId}/assets`, {
+        method: 'DELETE',
+        body: JSON.stringify({ ids: [action.asset.id] }),
+      })
+    }).catch((e) => {
+      console.error('Failed to remove the reviewed tag:', e)
+      uiStore.toast(`Could not remove the "${reviewedTagName()}" tag: ${e instanceof Error ? e.message : e}`, 'error', 4000)
+    })
+  }
+
+  // One-time migration: tag everything kept on this device before the setting was turned on
+  async function tagKeptAssets(): Promise<{ tagged: number; alreadyTagged: number; failed: number; error?: string }> {
+    const ids = reviewedStore.keptIds()
+    return enqueueTagRequest(async () => {
+      const tagId = await ensureReviewedTag()
+      const summary: { tagged: number; alreadyTagged: number; failed: number; error?: string } = {
+        tagged: 0,
+        alreadyTagged: 0,
+        failed: 0,
+      }
+      for (let start = 0; start < ids.length; start += TAG_BATCH_SIZE) {
+        const batch = ids.slice(start, start + TAG_BATCH_SIZE)
+        try {
+          const results = await apiRequest<BulkIdResponse[]>(`/tags/${tagId}/assets`, {
+            method: 'PUT',
+            body: JSON.stringify({ ids: batch }),
+          })
+          const byId = new Map((Array.isArray(results) ? results : []).map((item) => [item.id, item]))
+          for (const id of batch) {
+            const result = byId.get(id)
+            if (result?.success) summary.tagged++
+            else if (result?.error === 'duplicate') summary.alreadyTagged++
+            else summary.failed++
+          }
+        } catch (e) {
+          console.error('Failed to tag kept assets:', e)
+          summary.failed += batch.length
+          summary.error ??= e instanceof Error ? e.message : String(e)
+        }
+      }
+      return summary
+    })
+  }
+
+  // Structured filter for "Not reviewed", or null to send the flat fields (other filters, or a
+  // server older than v3.2, where "Not reviewed" falls back to the whole library)
+  async function resolveSearchFilter(): Promise<SearchFilter | null> {
+    if (preferencesStore.albumFilter.type !== 'not-reviewed') return null
+    const version = await ensureServerVersion()
+    if (!supportsStructuredFilter(version)) {
+      if (!warnedUnsupportedFilter) {
+        warnedUnsupportedFilter = true
+        uiStore.toast('"Not reviewed" needs Immich v3.2 or newer. Showing all photos.', 'info', 4000)
+      }
+      return null
+    }
+    // One lookup per review flow, so all pages of a flow use the same filter
+    if (!flowTagId || flowTagId.generation !== reviewFlowGeneration) {
+      flowTagId = { generation: reviewFlowGeneration, request: lookupReviewedTagId() }
+    }
+    const filter = unreviewedFilter(await flowTagId.request)
+    if (uiStore.skipVideos) {
+      filter.type = { eq: 'IMAGE' }
+    }
+    return filter
+  }
+
+  function noMatchMessage(): string {
+    if (preferencesStore.albumFilter.type === 'not-reviewed') {
+      return supportsReviewedFilter.value
+        ? 'Nothing left to review: every photo is a favorite, in an album or tagged as reviewed.'
+        : 'No unreviewed assets found. Clear the reviewed cache to start over.'
+    }
+    return 'No unreviewed photos match the album filter. Change it in the settings.'
+  }
+
   // Test connection
   async function testConnection(): Promise<boolean> {
     try {
@@ -197,17 +413,21 @@ export function useImmich() {
   // Fetch a random asset
   async function fetchRandomAsset(): Promise<ImmichAsset | null> {
     try {
+      const filter = await resolveSearchFilter()
       const attempts = uiStore.skipVideos ? SKIP_VIDEOS_MAX_ATTEMPTS : RANDOM_MAX_ATTEMPTS
       for (let attempt = 0; attempt < attempts; attempt++) {
-        const body: RandomSearchRequest = {
-          size: uiStore.skipVideos ? SKIP_VIDEOS_BATCH_SIZE : RANDOM_BATCH_SIZE,
+        const size = uiStore.skipVideos ? SKIP_VIDEOS_BATCH_SIZE : RANDOM_BATCH_SIZE
+        let body: RandomSearchRequest
+        if (filter) {
+          body = { size, filter }
+        } else {
           // Explicit: Immich v3 otherwise also returns hidden assets (e.g. live photo video parts)
-          visibility: 'timeline',
+          body = { size, visibility: 'timeline' }
+          if (uiStore.skipVideos) {
+            body.type = 'IMAGE'
+          }
+          applyAlbumFilter(body)
         }
-        if (uiStore.skipVideos) {
-          body.type = 'IMAGE'
-        }
-        applyAlbumFilter(body)
         // GET /assets/random was removed in Immich v3; POST /search/random works on v1.116+
         const assets = await apiRequest<ImmichAsset[]>('/search/random', {
           method: 'POST',
@@ -223,7 +443,7 @@ export function useImmich() {
       }
 
       if (preferencesStore.albumFilter.type !== 'all') {
-        throw new Error('No unreviewed photos match the album filter. Change it in the settings.')
+        throw new Error(noMatchMessage())
       }
       if (uiStore.skipVideos) {
         throw new Error('No unreviewed photos found after skipping videos.')
@@ -235,9 +455,34 @@ export function useImmich() {
     }
   }
 
-  async function fetchChronologicalBatch(page: number): Promise<{ items: ImmichAsset[]; nextPage: number | null }> {
+  async function fetchChronologicalBatch(
+    page: number,
+    cursor: string | undefined
+  ): Promise<{ items: ImmichAsset[]; nextPage: number | null; cursor?: string }> {
+    const direction = preferencesStore.reviewOrder === 'chronological-desc' ? 'desc' : 'asc'
+    const filter = await resolveSearchFilter()
+    if (filter) {
+      // The structured shape pages with a cursor; page/order are deprecated flat fields
+      const body: MetadataSearchRequest = {
+        size: CHRONO_PAGE_SIZE,
+        filter,
+        orderBy: { field: 'fileCreatedAt', direction },
+      }
+      if (cursor) body.cursor = cursor
+      const response = await apiRequest<MetadataSearchResponse>('/search/metadata', {
+        method: 'POST',
+        body: JSON.stringify(body),
+      })
+      const nextCursor = response?.assets?.nextCursor || undefined
+      return {
+        items: response?.assets?.items ?? [],
+        nextPage: nextCursor ? page + 1 : null,
+        cursor: nextCursor,
+      }
+    }
+
     const body: MetadataSearchRequest = {
-      order: preferencesStore.reviewOrder === 'chronological-desc' ? 'desc' : 'asc',
+      order: direction,
       page,
       size: CHRONO_PAGE_SIZE,
       // Explicit: Immich v3 otherwise also returns hidden assets (e.g. live photo video parts)
@@ -281,9 +526,10 @@ export function useImmich() {
     const request = (async () => {
       const page = chronologicalPage.value
       if (page === null) return
-      const batch = await fetchChronologicalBatch(page)
+      const batch = await fetchChronologicalBatch(page, chronologicalCursor)
       if (generation !== reviewFlowGeneration) return
       chronologicalPage.value = batch.nextPage
+      chronologicalCursor = batch.cursor
       chronologicalQueue.value.push(...batch.items.filter(isReviewable))
     })().finally(() => {
       if (chronologicalRequest === request) {
@@ -321,7 +567,9 @@ export function useImmich() {
       if (currentAsset.value) {
         preloadNextAsset()
       } else {
-        if (preferencesStore.albumFilter.type !== 'all') {
+        if (preferencesStore.albumFilter.type === 'not-reviewed') {
+          error.value = noMatchMessage()
+        } else if (preferencesStore.albumFilter.type !== 'all') {
           error.value = 'No photos match the album filter. Change it in the settings.'
         } else if (preferencesStore.reviewOrder !== 'random') {
           error.value = uiStore.skipVideos
@@ -521,7 +769,7 @@ export function useImmich() {
   async function keepPhoto(): Promise<void> {
     if (!currentAsset.value) return
     const assetToKeep = currentAsset.value
-    actionHistory.value.push({ asset: assetToKeep, type: 'keep' })
+    actionHistory.value.push({ asset: assetToKeep, type: 'keep', tagged: tagReviewedAsset(assetToKeep) })
     reviewedStore.markReviewed(assetToKeep.id, 'keep')
     uiStore.incrementKept()
     uiStore.toast('Photo kept ✓', 'success', 1500)
@@ -543,6 +791,7 @@ export function useImmich() {
         asset: assetToKeep,
         type: 'keepToAlbum',
         albumName: album.albumName,
+        tagged: tagReviewedAsset(assetToKeep),
       })
       reviewedStore.markReviewed(assetToKeep.id, 'keep')
       uiStore.incrementKept()
@@ -571,7 +820,7 @@ export function useImmich() {
       currentAsset.value = updatedAsset
 
       if (nextFavorite) {
-        actionHistory.value.push({ asset: updatedAsset, type: 'keep' })
+        actionHistory.value.push({ asset: updatedAsset, type: 'keep', tagged: tagReviewedAsset(updatedAsset) })
         reviewedStore.markReviewed(updatedAsset.id, 'keep')
         uiStore.incrementKept()
         uiStore.toast('Favorited ✓', 'success', 1500)
@@ -663,6 +912,7 @@ export function useImmich() {
     }
 
     reviewedStore.unmarkReviewed(lastAction.asset.id)
+    untagReviewedAsset(lastAction)
     uiStore.decrementKept()
     if (lastAction.type === 'keepToAlbum' && lastAction.albumName) {
       uiStore.toast(`Back to photo (in ${lastAction.albumName})`, 'info', 2000)
@@ -698,5 +948,8 @@ export function useImmich() {
     getAuthHeaders,
     fetchAlbums,
     addAssetToAlbum,
+    ensureServerVersion,
+    supportsReviewedFilter,
+    tagKeptAssets,
   }
 }

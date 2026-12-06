@@ -53,6 +53,27 @@ describe('preferences store', () => {
     expect(usePreferencesStore().albumFilter).toEqual({ type: 'all' })
   })
 
+  it('keeps the reviewed tag off by default and persists it', async () => {
+    useAuthStore().setConfig('http://server-a', 'key-a', 'Alice')
+    const prefs = usePreferencesStore()
+    expect(prefs.reviewedTag).toEqual({ enabled: false, name: 'reviewed' })
+
+    prefs.setReviewedTagEnabled(true)
+    prefs.setReviewedTagName('  done  ')
+    prefs.setAlbumFilter({ type: 'not-reviewed' })
+    await nextTick()
+
+    setActivePinia(createPinia())
+    useAuthStore().setConfig('http://server-a', 'key-a', 'Alice')
+    const reloaded = usePreferencesStore()
+    expect(reloaded.reviewedTag).toEqual({ enabled: true, name: 'done' })
+    expect(reloaded.albumFilter).toEqual({ type: 'not-reviewed' })
+
+    // An empty name falls back to the default
+    reloaded.setReviewedTagName('   ')
+    expect(reloaded.reviewedTag.name).toBe('reviewed')
+  })
+
   it('switches namespace when user changes', async () => {
     const auth = useAuthStore()
     auth.setConfig('http://server-a', 'key-a', 'Alice')

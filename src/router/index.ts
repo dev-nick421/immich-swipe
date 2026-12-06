@@ -1,5 +1,9 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
+import { captureUrlFilter } from '@/utils/urlFilter'
+
+// Before the router reads the location: its redirects (login, user selection) drop the query
+captureUrlFilter()
 
 const router = createRouter({
   history: createWebHistory(import.meta.env.BASE_URL),

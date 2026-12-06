@@ -72,6 +72,21 @@ export interface AddAssetsToAlbumRequest {
 
 export type AssetVisibility = 'archive' | 'timeline' | 'hidden' | 'locked'
 
+// Structured search filter (Immich v3.2+); only the conditions this app sends.
+// Mutually exclusive with the deprecated flat fields (visibility, type, order, page, ...).
+export interface SearchFilter {
+  visibility?: { eq: AssetVisibility }
+  type?: { eq: 'IMAGE' | 'VIDEO' }
+  isFavorite?: { eq: boolean }
+  hasAlbums?: { eq: boolean }
+  tagIds?: { none?: string[]; any?: string[]; all?: string[] }
+}
+
+export interface SearchOrder {
+  field: 'fileCreatedAt' | 'localDateTime'
+  direction: 'asc' | 'desc'
+}
+
 // POST /search/random (replaces GET /assets/random, which Immich v3 removed)
 export interface RandomSearchRequest {
   size?: number
@@ -79,6 +94,7 @@ export interface RandomSearchRequest {
   visibility?: AssetVisibility
   isNotInAlbum?: boolean
   albumIds?: string[]
+  filter?: SearchFilter
 }
 
 // POST /search/metadata (only the fields this app uses)
@@ -89,6 +105,9 @@ export interface MetadataSearchRequest {
   visibility?: AssetVisibility
   isNotInAlbum?: boolean
   albumIds?: string[]
+  filter?: SearchFilter
+  orderBy?: SearchOrder
+  cursor?: string
 }
 
 export interface MetadataSearchResponse {
@@ -97,5 +116,29 @@ export interface MetadataSearchResponse {
     count?: number
     items?: ImmichAsset[]
     nextPage?: string | null
+    // v3.2+, answers requests that use filter/orderBy/cursor
+    nextCursor?: string | null
   }
+}
+
+// GET /server/version
+export interface ServerVersion {
+  major: number
+  minor: number
+  patch: number
+}
+
+// GET /tags, PUT /tags (only the fields this app uses)
+export interface ImmichTag {
+  id: string
+  name: string
+  // Full path, e.g. "parent/child"
+  value: string
+}
+
+// PUT and DELETE /tags/{id}/assets
+export interface BulkIdResponse {
+  id: string
+  success: boolean
+  error?: 'duplicate' | 'no_permission' | 'not_found' | 'unknown' | 'validation'
 }

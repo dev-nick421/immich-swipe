@@ -25,7 +25,8 @@ Swipe-review your Immich library: right = keep, left = trash. Like a dating app,
 
 - Swipe (touch/mouse) or use keyboard/buttons
 - Random or chronological review (oldest/newest first)
-- Album filter: whole library, only photos in no album, or one album
+- Album filter: whole library, not reviewed yet (Immich v3.2+), only photos in no album, or one album
+- Optional "reviewed" tag in Immich, so review progress is shared across devices and users (see below)
 - Shows which albums a photo is in, and asks before deleting a photo that is in an album
 - Skip videos toggle
 - Favorite toggle (press `F`)
@@ -44,9 +45,25 @@ Swipe-review your Immich library: right = keep, left = trash. Like a dating app,
 | Undo | `Ctrl/⌘+Z` or `↑` | ↶ |
 | Favorite | `F` | ♡ |
 | Add to album | `0–9` (configured) | Album icon |
-| Settings (order, album filter, skip videos, theme, history, logout) | | ⚙ in the header |
+| Settings (order, album filter, skip videos, reviewed tag, theme, history, logout) | | ⚙ in the header |
 
 A short "How it works" guide is shown on first start; reopen it from the settings.
+
+### Shared review progress (reviewed tag)
+
+By default, the list of reviewed photos lives only in the browser (localStorage). To share progress
+across devices, or with someone else reviewing the same library, turn on **Mark reviewed photos with
+an Immich tag** in the settings (off by default; tag name `reviewed`, changeable):
+
+- Keep, favorite and add to album also add the tag in Immich. Undo removes it again (unless the photo
+  had it before). Delete is unchanged: it moves the photo to the trash.
+- **Tag them** tags the photos already kept in this browser before the setting was on (one-time).
+- The **Not reviewed** filter (Immich v3.2+) shows only timeline photos that are not a favorite, in no
+  album and don't have the tag. It is hidden on older servers.
+- The API key needs `tag.read`, `tag.create` and `tag.asset` (see [permissions](#immich-api-key-permissions)).
+
+Links can open the app with a filter: `https://swipe.example.com/?filter=not-reviewed`
+(also `not-in-album` and `all`). The filter is saved like one picked in the settings.
 
 ### Install as an app
 
@@ -197,7 +214,7 @@ Did the `.env` values make it into the build? The browser console logs `[Auth] V
 
 ## Compatibility
 
-Requires Immich v1.116 or newer, including v2.x and v3.x.
+Requires Immich v1.116 or newer, including v2.x and v3.x. The **Not reviewed** filter needs v3.2 or newer.
 
 ## Stored data (localStorage)
 
@@ -206,7 +223,7 @@ Requires Immich v1.116 or newer, including v2.x and v3.x.
 - `immich-swipe-skip-videos`
 - `immich-swipe-stats:<server>:<user>` (keep/delete counters)
 - `immich-swipe-reviewed:<server>:<user>` (already reviewed IDs + decision)
-- `immich-swipe-preferences:<server>:<user>` (order mode, album filter, album hotkeys)
+- `immich-swipe-preferences:<server>:<user>` (order mode, album filter, album hotkeys, reviewed tag setting)
 - `immich-swipe-tutorial-seen` (the "How it works" guide was closed)
 
 ## Immich API key permissions
@@ -223,6 +240,9 @@ An API key with all permissions works. For a restricted key, grant:
 | Favorite | `asset.update` |
 | Albums (list, marks, filter) | `album.read` |
 | Add to album | `albumAsset.create` |
+| Reviewed tag: find it (also used by the **Not reviewed** filter) | `tag.read` |
+| Reviewed tag: create it on first use | `tag.create` |
+| Reviewed tag: tag and untag photos | `tag.asset` |
 
 ## Development scripts
 

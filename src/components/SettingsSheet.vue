@@ -3,6 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { useUiStore } from '@/stores/ui'
 import { useAuthStore } from '@/stores/auth'
 import { usePreferencesStore } from '@/stores/preferences'
+import { useReviewedStore } from '@/stores/reviewed'
 import type { AlbumFilter } from '@/stores/preferences'
 import type { ImmichAlbum } from '@/types/immich'
 import BottomSheet from '@/components/BottomSheet.vue'
@@ -13,6 +14,9 @@ const props = defineProps<{
   albums: ImmichAlbum[]
   albumsLoading: boolean
   albumsError: string | null
+  // Immich v3.2+: the "Not reviewed" filter needs the structured search filter
+  supportsReviewedFilter: boolean
+  taggingKept: boolean
 }>()
 
 const emit = defineEmits<{
@@ -20,22 +24,28 @@ const emit = defineEmits<{
   reset: []
   logout: []
   loadAlbums: []
+  tagKept: []
 }>()
 
 const uiStore = useUiStore()
 const authStore = useAuthStore()
 const preferencesStore = usePreferencesStore()
+const reviewedStore = useReviewedStore()
 
 const orderOptions = [
   { value: 'random' as const, label: 'Random' },
   { value: 'chronological' as const, label: 'Oldest' },
   { value: 'chronological-desc' as const, label: 'Newest' },
 ]
-const filterOptions = [
+const filterOptions = computed(() => [
   { value: 'all' as const, label: 'All' },
+  // Hidden on older servers, unless it is already selected (e.g. via ?filter=not-reviewed)
+  ...(props.supportsReviewedFilter || filterMode.value === 'not-reviewed'
+    ? [{ value: 'not-reviewed' as const, label: 'Not reviewed' }]
+    : []),
   { value: 'not-in-album' as const, label: 'No album' },
   { value: 'album' as const, label: 'In album' },
-]
+])
 const themeOptions = [
   { value: 'light' as const, label: 'Light' },
   { value: 'dark' as const, label: 'Dark' },
@@ -88,10 +98,23 @@ function selectAlbum(albumId: string) {
 }
 
 const filterDescription = computed(() => {
+  if (filterMode.value === 'not-reviewed') {
+    if (!props.supportsReviewedFilter) return 'Needs Immich v3.2 or newer. Showing your whole library.'
+    return `Not a favorite, in no album and not tagged “${preferencesStore.reviewedTag.name}”`
+  }
   if (filterMode.value === 'not-in-album') return 'Only photos that are in no album'
   if (filterMode.value === 'album') return 'Only photos from one album'
   return 'Your whole library'
 })
+
+// Reviewed tag: keep, favorite and add to album also tag the photo in Immich
+const keptOnDevice = computed(() => reviewedStore.keptIds().length)
+
+function setReviewedTagName(event: Event) {
+  const input = event.target as HTMLInputElement
+  preferencesStore.setReviewedTagName(input.value)
+  input.value = preferencesStore.reviewedTag.name
+}
 
 function showTutorial() {
   emit('close')
@@ -168,6 +191,57 @@ const serverHost = computed(() => {
           />
         </span>
       </button>
+
+      <section class="rounded-2xl bg-field">
+        <button
+          type="button"
+          role="switch"
+          :aria-checked="preferencesStore.reviewedTag.enabled"
+          class="flex w-full items-center justify-between gap-4 px-4 py-3 text-left"
+          @click="preferencesStore.setReviewedTagEnabled(!preferencesStore.reviewedTag.enabled)"
+        >
+          <span>
+            <span class="block font-medium">Mark reviewed photos with an Immich tag</span>
+            <span class="block text-sm text-muted">Keep, favorite and add to album also add a tag, so other devices and users skip them</span>
+          </span>
+          <span
+            class="relative h-7 w-12 shrink-0 rounded-full transition-colors"
+            :class="preferencesStore.reviewedTag.enabled ? 'bg-primary' : 'bg-field-strong'"
+          >
+            <span
+              class="absolute top-0.5 size-6 rounded-full shadow transition-all"
+              :class="preferencesStore.reviewedTag.enabled ? 'left-[1.375rem] bg-primary-fg' : 'left-0.5 bg-white'"
+            />
+          </span>
+        </button>
+        <div v-if="preferencesStore.reviewedTag.enabled" class="space-y-3 border-t border-line px-4 py-3">
+          <label class="flex items-center justify-between gap-4 text-sm">
+            <span class="font-medium">Tag name</span>
+            <input
+              type="text"
+              autocomplete="off"
+              autocapitalize="off"
+              spellcheck="false"
+              class="h-9 w-40 rounded-lg border border-transparent bg-raised px-3 text-fg focus:border-fg/20 focus:outline-none focus:ring-4 focus:ring-fg/10 dark:bg-field-strong"
+              :value="preferencesStore.reviewedTag.name"
+              @change="setReviewedTagName"
+              @keydown.enter="($event.target as HTMLInputElement).blur()"
+            />
+          </label>
+          <div v-if="keptOnDevice > 0" class="flex items-center justify-between gap-4">
+            <span class="text-sm text-muted">Tag the {{ keptOnDevice }} photos already kept in this browser</span>
+            <button
+              type="button"
+              class="shrink-0 rounded-full bg-raised px-3 py-1.5 text-sm font-medium transition-colors hover:bg-field-strong disabled:opacity-50 dark:bg-field-strong"
+              :disabled="taggingKept"
+              @click="emit('tagKept')"
+            >
+              {{ taggingKept ? 'Tagging…' : 'Tag them' }}
+            </button>
+          </div>
+          <p class="text-xs text-muted">The API key needs the tag.read, tag.create and tag.asset permissions.</p>
+        </div>
+      </section>
 
       <section>
         <h3 class="mb-2 text-sm font-medium text-muted">Appearance</h3>
