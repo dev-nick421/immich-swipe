@@ -202,7 +202,7 @@ const serverHost = computed(() => {
         >
           <span>
             <span class="block font-medium">Mark reviewed photos with an Immich tag</span>
-            <span class="block text-sm text-muted">Keep, favorite and add to album also add a tag, so other devices and users skip them</span>
+            <span class="block text-sm text-muted">Keep, favorite and add to album also add a tag. On your other devices, the “Not reviewed” filter (Immich v3.2+) then skips these photos</span>
           </span>
           <span
             class="relative h-7 w-12 shrink-0 rounded-full transition-colors"
@@ -222,7 +222,7 @@ const serverHost = computed(() => {
               autocomplete="off"
               autocapitalize="off"
               spellcheck="false"
-              class="h-9 w-40 rounded-lg border border-transparent bg-raised px-3 text-fg focus:border-fg/20 focus:outline-none focus:ring-4 focus:ring-fg/10 dark:bg-field-strong"
+              class="h-9 w-48 rounded-lg border border-transparent bg-raised px-3 text-fg focus:border-fg/20 focus:outline-none focus:ring-4 focus:ring-fg/10 dark:bg-field-strong"
               :value="preferencesStore.reviewedTag.name"
               @change="setReviewedTagName"
               @keydown.enter="($event.target as HTMLInputElement).blur()"
@@ -239,7 +239,7 @@ const serverHost = computed(() => {
               {{ taggingKept ? 'Tagging…' : 'Tag them' }}
             </button>
           </div>
-          <p class="text-xs text-muted">The API key needs the tag.read, tag.create and tag.asset permissions.</p>
+          <p class="text-xs text-muted">Tags belong to your Immich account: other users don’t see them, and you can only tag your own photos. The API key needs the tag.read, tag.create and tag.asset permissions; without them, reviews are only saved in this browser.</p>
         </div>
       </section>
 

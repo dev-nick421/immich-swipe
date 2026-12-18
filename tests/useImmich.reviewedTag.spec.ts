@@ -58,8 +58,8 @@ function bodiesOf(fetchMock: Mock, method: string, path: string): Record<string,
 
 const v341 = () => ({ major: 3, minor: 4, patch: 1, prerelease: null, featureLevel: 0 })
 const existingTag = () => [
-  { id: 'other-tag', name: 'reviewed', value: 'people/reviewed' },
-  { id: TAG_ID, name: 'reviewed', value: 'reviewed' },
+  { id: 'other-tag', name: 'reviewed', value: 'reviewed' },
+  { id: TAG_ID, name: 'reviewed', value: 'immich-swipe/reviewed' },
 ]
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 10))
@@ -203,7 +203,6 @@ describe('useImmich reviewed tag', () => {
     localStorage.clear()
     setActivePinia(createPinia())
     useAuthStore().setConfig('http://immich.example.com', 'api-key', 'Alice')
-    usePreferencesStore().setReviewedTagEnabled(true)
     tagAssetResults = (ids) => ids.map((id) => ({ id, success: true }))
     fetchMock = mockFetch({
       'PUT /tags': (body) => (body.tags as string[]).map((name) => ({ id: TAG_ID, name, value: name })),
@@ -229,7 +228,7 @@ describe('useImmich reviewed tag', () => {
     await immich.keepPhoto()
     await flush()
 
-    expect(bodiesOf(fetchMock, 'PUT', '/tags')).toEqual([{ tags: ['reviewed'] }])
+    expect(bodiesOf(fetchMock, 'PUT', '/tags')).toEqual([{ tags: ['immich-swipe/reviewed'] }])
     expect(bodiesOf(fetchMock, 'PUT', `/tags/${TAG_ID}/assets`)).toEqual([{ ids: ['a1'] }])
     expect(useReviewedStore().isReviewed('a1')).toBe(true)
   })
@@ -298,9 +297,9 @@ describe('useImmich reviewed tag', () => {
     expect(tagCalls).toHaveLength(0)
   })
 
-  it('reports a failed tag request but still counts the review', async () => {
+  it('reports a failed tag request but still counts the review, and tries again', async () => {
     fetchMock = mockFetch({
-      'PUT /tags': () => new Response(JSON.stringify({ message: 'Missing required permission: tag.create' }), { status: 403 }),
+      'PUT /tags': () => new Response(JSON.stringify({ message: 'Database is down' }), { status: 500 }),
       'POST /search/random': () => [makeAsset('next-1')],
     })
     const uiStore = useUiStore()
@@ -311,7 +310,57 @@ describe('useImmich reviewed tag', () => {
     expect(uiStore.keptCount).toBe(1)
     expect(useReviewedStore().isReviewed('a1')).toBe(true)
     expect(uiStore.toastType).toBe('error')
-    expect(uiStore.toastMessage).toContain('tag.create')
+    expect(uiStore.toastMessage).toContain('Database is down')
+
+    immich.currentAsset.value = makeAsset('a2')
+    await immich.keepPhoto()
+    await flush()
+    expect(bodiesOf(fetchMock, 'PUT', '/tags')).toHaveLength(2)
+  })
+
+  it('says once that a tag permission is missing, then only tracks locally', async () => {
+    fetchMock = mockFetch({
+      'PUT /tags': () => new Response(JSON.stringify({ message: 'Missing required permission: tag.create' }), { status: 403 }),
+      'POST /search/random': () => [makeAsset('next-1')],
+    })
+    const uiStore = useUiStore()
+    const toast = vi.spyOn(uiStore, 'toast')
+    const notices = () => toast.mock.calls.filter(([message]) => message.includes('tag.create'))
+    const immich = setup()
+    for (const id of ['a1', 'a2', 'a3']) {
+      immich.currentAsset.value = makeAsset(id)
+      await immich.keepPhoto()
+      await flush()
+    }
+
+    expect(notices()).toHaveLength(1)
+    expect(notices()[0][1]).toBe('info')
+    expect(bodiesOf(fetchMock, 'PUT', '/tags')).toHaveLength(1)
+    expect(useReviewedStore().keptIds()).toEqual(['a1', 'a2', 'a3'])
+
+    // Changing the setting tries again
+    usePreferencesStore().setReviewedTagName('other')
+    immich.currentAsset.value = makeAsset('a4')
+    await flush()
+    await immich.keepPhoto()
+    await flush()
+    expect(bodiesOf(fetchMock, 'PUT', '/tags')).toHaveLength(2)
+  })
+
+  it('says once that photos of other users cannot be tagged, and keeps tagging own photos', async () => {
+    tagAssetResults = (ids) =>
+      ids.map((id) => (id.startsWith('partner') ? { id, success: false, error: 'no_permission' } : { id, success: true }))
+    const toast = vi.spyOn(useUiStore(), 'toast')
+    const immich = setup()
+    for (const id of ['partner-1', 'partner-2', 'own-1']) {
+      immich.currentAsset.value = makeAsset(id)
+      await immich.keepPhoto()
+      await flush()
+    }
+
+    expect(toast.mock.calls.filter(([message]) => message.includes('other users'))).toHaveLength(1)
+    expect(bodiesOf(fetchMock, 'PUT', `/tags/${TAG_ID}/assets`)).toHaveLength(3)
+    expect(useReviewedStore().isReviewed('partner-1')).toBe(true)
   })
 
   it('tags every asset kept in this browser, in batches', async () => {

@@ -68,11 +68,14 @@
   - Metadata mit `filter`: Sortierung über `orderBy: { field: 'fileCreatedAt', direction }`, Paging über `cursor` / `assets.nextCursor` statt `page` / `nextPage`
   - „Not reviewed“ (`src/utils/reviewedFilter.ts`): `{ visibility: { eq: 'timeline' }, isFavorite: { eq: false }, hasAlbums: { eq: false }, tagIds: { none: [tagId] } }`; ohne Tag-ID (Tag fehlt / kein `tag.read`) ohne `tagIds`. Skip Videos ergänzt `type: { eq: 'IMAGE' }`. Definition stabil halten: externe Tools (z.B. ein Dashboard, das Unreviewed zählt) senden denselben Filter.
   - Server < v3.2: Option in den Einstellungen ausgeblendet; ist sie trotzdem aktiv (z.B. per URL), fällt die Suche auf „alle“ zurück (Toast).
-- Reviewed-Tag (opt-in, Einstellungen):
+- Offset-Paging: `page` und `cursor` sind in Immich beide ein Offset. Fallen Assets aus dem Ergebnis (Trash, Tag, Album, Favorit), rutscht der Rest nach. `noteLeftResults()` zählt sie, `loadChronologicalBatch()` geht entsprechend viele Seiten zurück; neue Aktionen, die Assets aus dem Ergebnis nehmen, dort melden.
+- Reviewed-Tag (standardmäßig an, abschaltbar; Default `immich-swipe/reviewed`):
+  - Tags gehören zum User: kein Abgleich zwischen Accounts. Nur der Besitzer kann ein Asset taggen (Partner-Fotos → `no_permission`, einmaliger Hinweis, nur lokal).
+  - 403 (Berechtigung fehlt) oder 404 → einmaliger Hinweis, danach bis zum Reload bzw. zur Änderung der Tag-Einstellung nur lokales Tracking.
   - Tag finden: `GET /tags`, Treffer über `value` (voller Pfad, z.B. `reviewed` oder `parent/child`), nicht `name`
   - Tag anlegen: `PUT /tags` mit `{ "tags": ["<name>"] }` (Upsert, Antwort ist ein Array)
   - Taggen/Entfernen: `PUT` bzw. `DELETE /tags/<tagId>/assets` mit `{ "ids": [...] }`; Antwort pro ID `{ id, success, error? }`, `error: 'duplicate'` = hatte den Tag schon (dann entfernt Undo ihn nicht)
-  - Keep, Favorit und Add-to-Album taggen; Delete (Swipe links) nicht. Tag-Requests laufen nacheinander (Queue), damit ein Undo das Taggen nicht überholt. Fehler → Toast, das Review zählt trotzdem.
+  - Keep, Favorit und Add-to-Album taggen; Delete (Swipe links) nicht. Tag-Requests laufen nacheinander (Queue), damit ein Undo das Taggen nicht überholt. Andere Fehler → Toast, das Review zählt trotzdem.
   - Einmal-Migration „Tag them“: taggt alle IDs der lokalen Keep-Liste (`immich-swipe-reviewed:…`) in Blöcken à 500.
 - URL-Parameter `?filter=not-reviewed|not-in-album|all`: `src/utils/urlFilter.ts` liest ihn in `src/router/index.ts` vor `createRouter()` (der Router liest die Location beim Erstellen, und seine Redirects zu Login/User-Auswahl verwerfen die Query), entfernt ihn aus der Adresszeile und `HomeView` übernimmt ihn als Album-Filter.
 - Papierkorb:

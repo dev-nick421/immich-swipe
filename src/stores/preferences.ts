@@ -21,20 +21,27 @@ interface StoredPreferences {
   reviewedTag?: ReviewedTagSettings
 }
 
-// Opt-in: keep/favorite/add-to-album also add an Immich tag, so other devices and users see the review
+// On by default: keep/favorite/add-to-album also add an Immich tag, so the user's other devices see the review
 export interface ReviewedTagSettings {
   enabled: boolean
   name: string
 }
 
 function defaultReviewedTag(): ReviewedTagSettings {
-  return { enabled: false, name: DEFAULT_REVIEWED_TAG }
+  return { enabled: true, name: DEFAULT_REVIEWED_TAG }
+}
+
+// Immich drops empty path segments: "/a//b/" is stored as "a/b"
+function normalizeTagName(name: string): string {
+  return name.trim().split('/').filter(Boolean).join('/') || DEFAULT_REVIEWED_TAG
 }
 
 function parseReviewedTag(value: unknown): ReviewedTagSettings {
   const tag = value as Partial<ReviewedTagSettings> | null
-  const name = typeof tag?.name === 'string' ? tag.name.trim() : ''
-  return { enabled: tag?.enabled === true, name: name || DEFAULT_REVIEWED_TAG }
+  return {
+    enabled: tag?.enabled !== false,
+    name: normalizeTagName(typeof tag?.name === 'string' ? tag.name : ''),
+  }
 }
 
 function parseAlbumFilter(value: unknown): AlbumFilter {
@@ -135,7 +142,7 @@ export const usePreferencesStore = defineStore('preferences', () => {
 
   // Empty names fall back to the default
   function setReviewedTagName(name: string) {
-    reviewedTag.value = { ...reviewedTag.value, name: name.trim() || DEFAULT_REVIEWED_TAG }
+    reviewedTag.value = { ...reviewedTag.value, name: normalizeTagName(name) }
   }
 
   // Load on init and whenever user/server changes

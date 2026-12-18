@@ -16,6 +16,13 @@ import type {
   ServerVersion,
 } from '@/types/immich'
 
+// HTTP error from Immich; the status tells a missing permission from a temporary failure
+class ApiError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message)
+  }
+}
+
 export function useImmich() {
   const authStore = useAuthStore()
   const uiStore = useUiStore()
@@ -41,10 +48,16 @@ export function useImmich() {
   const deleteConfirmation = ref<{ asset: ImmichAsset; albums: ImmichAlbum[] } | null>(null)
 
   const chronologicalQueue = ref<ImmichAsset[]>([])
-  // Next page to request; null once the last page has been loaded
-  const chronologicalPage = ref<number | null>(1)
-  // Cursor for the next page when the structured filter is used (Immich v3.2+)
-  let chronologicalCursor: string | undefined
+  // Page after the last one loaded, and whether that was the last page
+  let chronologicalPage = 1
+  let chronologicalExhausted = false
+  // Cursor per page when the structured filter is used (Immich v3.2+)
+  const chronologicalCursors = new Map<number, string>()
+  // Assets already queued in this flow: pages overlap after stepping back
+  const chronologicalSeen = new Set<string>()
+  // Assets that left the search results (trashed, tagged, ...) since the last page was requested
+  const leftResults = new Set<string>()
+  let preloadRequest: Promise<void> | null = null
   let chronologicalRequest: Promise<void> | null = null
   // Bumped on every reset so responses from a previous flow are dropped
   let reviewFlowGeneration = 0
@@ -60,6 +73,9 @@ export function useImmich() {
   const reviewedTagRequests = new Map<string, Promise<string>>()
   // Tag id the "Not reviewed" filter of the current review flow excludes
   let flowTagId: { generation: number; request: Promise<string | null> } | null = null
+  // Immich refused tagging (missing permission, no tag API): reviews are only tracked locally
+  let taggingUnavailable = false
+  let warnedForeignAsset = false
   // Tag requests run one after another, so an undo never overtakes the tagging it reverts
   let tagQueue: Promise<unknown> = Promise.resolve()
 
@@ -82,9 +98,13 @@ export function useImmich() {
   function resetReviewFlow() {
     reviewFlowGeneration++
     chronologicalQueue.value = []
-    chronologicalPage.value = 1
-    chronologicalCursor = undefined
+    chronologicalPage = 1
+    chronologicalExhausted = false
+    chronologicalCursors.clear()
+    chronologicalSeen.clear()
+    leftResults.clear()
     chronologicalRequest = null
+    preloadRequest = null
     flowTagId = null
     nextAsset.value = null
     pendingAssets.value = []
@@ -113,7 +133,17 @@ export function useImmich() {
       warnedUnsupportedFilter = false
       reviewedTagIds.clear()
       reviewedTagRequests.clear()
+      taggingUnavailable = false
+      warnedForeignAsset = false
       resetReviewFlow()
+    }
+  )
+
+  // Changing the tag settings is a reason to try again
+  watch(
+    () => preferencesStore.reviewedTag,
+    () => {
+      taggingUnavailable = false
     }
   )
 
@@ -197,7 +227,7 @@ export function useImmich() {
     }
 
     if (!response.ok) {
-      throw new Error(describeHttpError(response, await response.text()))
+      throw new ApiError(describeHttpError(response, await response.text()), response.status)
     }
 
     // Handle empty
@@ -284,6 +314,11 @@ export function useImmich() {
     return result
   }
 
+  // 403: the API key lacks a tag permission, 404: server without this tag API
+  function isTaggingUnsupported(e: unknown): boolean {
+    return e instanceof ApiError && (e.status === 403 || e.status === 404)
+  }
+
   function describeBulkError(result: BulkIdResponse): string {
     if (result.error === 'no_permission') return 'no permission for this asset'
     if (result.error === 'not_found') return 'asset not found'
@@ -296,17 +331,35 @@ export function useImmich() {
     if (!preferencesStore.reviewedTag.enabled) return undefined
     const name = reviewedTagName()
     return enqueueTagRequest(async () => {
+      if (taggingUnavailable) return null
       const tagId = await ensureReviewedTag()
       const results = await apiRequest<BulkIdResponse[]>(`/tags/${tagId}/assets`, {
         method: 'PUT',
         body: JSON.stringify({ ids: [asset.id] }),
       })
       const result = Array.isArray(results) ? results.find((item) => item.id === asset.id) : undefined
-      if (!result || result.success) return tagId
-      if (result.error === 'duplicate') return null
+      if (!result || result.success || result.error === 'duplicate') {
+        noteLeftResults(asset.id, 'tag')
+        return result?.error === 'duplicate' ? null : tagId
+      }
+      if (result.error === 'no_permission') {
+        // Only the owner can tag an asset, e.g. not the photos a partner shares
+        if (!warnedForeignAsset) {
+          warnedForeignAsset = true
+          uiStore.toast('Photos of other users cannot be tagged. Their review is only saved in this browser.', 'info', 5000)
+        }
+        return null
+      }
       throw new Error(describeBulkError(result))
     }).catch((e) => {
       console.error('Failed to add the reviewed tag:', e)
+      if (isTaggingUnsupported(e)) {
+        taggingUnavailable = true
+        uiStore.toast(`Reviews are only saved in this browser, Immich refused the "${name}" tag: ${e.message}`, 'info', 6000)
+        return null
+      }
+      // The tag may have been deleted in Immich: look it up again next time
+      reviewedTagIds.delete(name)
       uiStore.toast(`Could not add the "${name}" tag: ${e instanceof Error ? e.message : e}`, 'error', 4000)
       return null
     })
@@ -349,6 +402,7 @@ export function useImmich() {
           const byId = new Map((Array.isArray(results) ? results : []).map((item) => [item.id, item]))
           for (const id of batch) {
             const result = byId.get(id)
+            if (result?.success || result?.error === 'duplicate') noteLeftResults(id, 'tag')
             if (result?.success) summary.tagged++
             else if (result?.error === 'duplicate') summary.alreadyTagged++
             else summary.failed++
@@ -359,6 +413,7 @@ export function useImmich() {
           summary.error ??= e instanceof Error ? e.message : String(e)
         }
       }
+      if (summary.tagged > 0) taggingUnavailable = false
       return summary
     })
   }
@@ -509,8 +564,25 @@ export function useImmich() {
     return { items, nextPage }
   }
 
+  // Immich pages by offset (its cursor is an encoded offset too), so every asset that leaves the
+  // results moves the rest forward, and the next page would skip as many unreviewed assets.
+  // Call this once the change is applied on the server, see loadChronologicalBatch().
+  function noteLeftResults(assetId: string, change: 'trash' | 'album' | 'favorite' | 'tag'): void {
+    const filter = preferencesStore.albumFilter.type
+    const leaves =
+      change === 'trash' ||
+      filter === 'not-reviewed' ||
+      (filter === 'not-in-album' && change === 'album')
+    if (leaves) leftResults.add(assetId)
+  }
+
   async function fetchNextChronologicalAsset(): Promise<ImmichAsset | null> {
-    while (chronologicalQueue.value.length === 0 && chronologicalPage.value !== null) {
+    while (chronologicalQueue.value.length === 0) {
+      if (chronologicalExhausted && leftResults.size === 0) {
+        // Tagging runs in the background and may still change what the last page skipped
+        await tagQueue
+        if (chronologicalExhausted && leftResults.size === 0) break
+      }
       await loadChronologicalBatch()
     }
 
@@ -524,13 +596,29 @@ export function useImmich() {
 
     const generation = reviewFlowGeneration
     const request = (async () => {
-      const page = chronologicalPage.value
-      if (page === null) return
-      const batch = await fetchChronologicalBatch(page, chronologicalCursor)
+      // Step back over the pages the results moved by. One extra page, because assets may have
+      // left before or after the last page was read.
+      const left = [...leftResults]
+      if (left.length === 0 && chronologicalExhausted) return
+      const stepBack = left.length > 0 ? Math.ceil(left.length / CHRONO_PAGE_SIZE) + 1 : 0
+      const page = Math.max(1, chronologicalPage - stepBack)
+      leftResults.clear()
+      let batch
+      try {
+        batch = await fetchChronologicalBatch(page, chronologicalCursors.get(page))
+      } catch (e) {
+        if (generation === reviewFlowGeneration) left.forEach((id) => leftResults.add(id))
+        throw e
+      }
       if (generation !== reviewFlowGeneration) return
-      chronologicalPage.value = batch.nextPage
-      chronologicalCursor = batch.cursor
-      chronologicalQueue.value.push(...batch.items.filter(isReviewable))
+      chronologicalExhausted = batch.nextPage === null
+      chronologicalPage = batch.nextPage ?? page + 1
+      if (batch.cursor) chronologicalCursors.set(chronologicalPage, batch.cursor)
+      for (const asset of batch.items) {
+        if (chronologicalSeen.has(asset.id) || !isReviewable(asset)) continue
+        chronologicalSeen.add(asset.id)
+        chronologicalQueue.value.push(asset)
+      }
     })().finally(() => {
       if (chronologicalRequest === request) {
         chronologicalRequest = null
@@ -562,7 +650,12 @@ export function useImmich() {
       if (resetFlow) {
         resetReviewFlow()
       }
-      currentAsset.value = await fetchNextAsset()
+      // Swiped before the preload finished: show that asset, a second fetch would skip it
+      if (preloadRequest) await preloadRequest
+      const preloaded = nextAsset.value
+      nextAsset.value = null
+      currentAsset.value =
+        preloaded && !reviewedStore.isReviewed(preloaded.id) ? preloaded : await fetchNextAsset()
 
       if (currentAsset.value) {
         preloadNextAsset()
@@ -588,21 +681,35 @@ export function useImmich() {
     }
   }
 
-  // Preload next
-  async function preloadNextAsset(): Promise<void> {
-    try {
-      nextAsset.value = await fetchNextAsset()
+  // Preload next; callers share the request in flight
+  function preloadNextAsset(): Promise<void> {
+    if (preloadRequest) return preloadRequest
 
+    const generation = reviewFlowGeneration
+    const request = (async () => {
+      const asset = await fetchNextAsset()
+      if (!asset || generation !== reviewFlowGeneration) return
       if (nextAsset.value) {
-        const url = getAssetThumbnailUrl(nextAsset.value.id, 'preview')
-        if (!url) return
-        fetch(url, {
-          headers: getAuthHeaders(),
-        }).catch(() => {})
+        // An undo lined up another asset in the meantime
+        pendingAssets.value.push(asset)
+        return
       }
-    } catch (e) {
-      console.error('Failed to preload next asset:', e)
-    }
+      nextAsset.value = asset
+
+      const url = getAssetThumbnailUrl(asset.id, 'preview')
+      if (!url) return
+      fetch(url, {
+        headers: getAuthHeaders(),
+      }).catch(() => {})
+    })()
+      .catch((e) => {
+        console.error('Failed to preload next asset:', e)
+      })
+      .finally(() => {
+        if (preloadRequest === request) preloadRequest = null
+      })
+    preloadRequest = request
+    return request
   }
 
   // Re-useable helper to show an asset and ensure we have a sensible "next" lined up
@@ -782,6 +889,7 @@ export function useImmich() {
     const assetToKeep = currentAsset.value
     try {
       await addAssetToAlbum(album.id, assetToKeep.id)
+      noteLeftResults(assetToKeep.id, 'album')
       const known = assetAlbums.value[assetToKeep.id]
       if (known && !known.some((item) => item.id === album.id)) {
         assetAlbums.value = { ...assetAlbums.value, [assetToKeep.id]: [...known, album] }
@@ -820,6 +928,7 @@ export function useImmich() {
       currentAsset.value = updatedAsset
 
       if (nextFavorite) {
+        noteLeftResults(updatedAsset.id, 'favorite')
         actionHistory.value.push({ asset: updatedAsset, type: 'keep', tagged: tagReviewedAsset(updatedAsset) })
         reviewedStore.markReviewed(updatedAsset.id, 'keep')
         uiStore.incrementKept()
@@ -872,6 +981,7 @@ export function useImmich() {
     const success = await deleteAsset(assetToDelete.id)
 
     if (success) {
+      noteLeftResults(assetToDelete.id, 'trash')
       actionHistory.value.push({ asset: assetToDelete, type: 'delete' })
       reviewedStore.markReviewed(assetToDelete.id, 'delete')
       uiStore.incrementDeleted()

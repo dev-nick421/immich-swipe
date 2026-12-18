@@ -7,8 +7,8 @@ Was umgesetzt ist und was noch offen ist. Größere Vorhaben vor der Umsetzung a
 
 | Bereich | Stand | Wo |
 |---|---|---|
-| Review-Flow | Random (`POST /search/random`) und chronologisch (`POST /search/metadata`, Paging über `nextPage`), Skip Videos, Album-Filter (alle / nicht reviewed / ohne Album / ein Album) | `src/composables/useImmich.ts` |
-| Geteilter Review-Stand | Opt-in Immich-Tag (`reviewed`) bei Keep/Favorit/Album, Undo entfernt ihn, Einmal-Migration der lokalen Keep-Liste; Filter „Not reviewed“ über den strukturierten `filter` (ab v3.2, sonst ausgeblendet); `?filter=` in der URL | `useImmich.ts`, `src/utils/`, `SettingsSheet.vue` |
+| Review-Flow | Random (`POST /search/random`) und chronologisch (`POST /search/metadata`, Paging über `nextPage`/`nextCursor`, geht zurück, wenn Assets aus dem Ergebnis fallen), Skip Videos, Album-Filter (alle / nicht reviewed / ohne Album / ein Album) | `src/composables/useImmich.ts` |
+| Geteilter Review-Stand | Immich-Tag (`immich-swipe/reviewed`, standardmäßig an, abschaltbar) bei Keep/Favorit/Album, ohne Berechtigung nur lokal, Undo entfernt ihn, Einmal-Migration der lokalen Keep-Liste; Filter „Not reviewed“ über den strukturierten `filter` (ab v3.2, sonst ausgeblendet); `?filter=` in der URL | `useImmich.ts`, `src/utils/`, `SettingsSheet.vue` |
 | Entscheidungen | Keep, Delete (Papierkorb), Favorit, Add-to-Album inkl. Hotkeys 0–9, Undo (zeigt das Asset wieder) | `useImmich.ts`, `src/views/HomeView.vue` |
 | Alben eines Fotos | Anzeige auf der Karte und im Album-Picker, Rückfrage vor dem Löschen | `useImmich.ts`, `SwipeCard.vue`, `AlbumPicker.vue` |
 | Reviewed-Cache & Statistik | pro Server/User in `localStorage` | `src/stores/reviewed.ts`, `src/stores/ui.ts` |

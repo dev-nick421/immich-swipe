@@ -1,6 +1,7 @@
 import type { SearchFilter, ServerVersion } from '@/types/immich'
 
-export const DEFAULT_REVIEWED_TAG = 'reviewed'
+// Nested (parent/child), so it can't clash with the user's own tags
+export const DEFAULT_REVIEWED_TAG = 'immich-swipe/reviewed'
 
 // The structured search filter ("filter" on /search/random and /search/metadata) exists since Immich v3.2
 export function supportsStructuredFilter(version: ServerVersion | null): boolean {

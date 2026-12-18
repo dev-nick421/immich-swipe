@@ -26,7 +26,7 @@ Swipe-review your Immich library: right = keep, left = trash. Like a dating app,
 - Swipe (touch/mouse) or use keyboard/buttons
 - Random or chronological review (oldest/newest first)
 - Album filter: whole library, not reviewed yet (Immich v3.2+), only photos in no album, or one album
-- Optional "reviewed" tag in Immich, so review progress is shared across devices and users (see below)
+- Marks reviewed photos with an Immich tag, so your other devices can skip them (can be turned off, see below)
 - Shows which albums a photo is in, and asks before deleting a photo that is in an album
 - Skip videos toggle
 - Favorite toggle (press `F`)
@@ -51,16 +51,22 @@ A short "How it works" guide is shown on first start; reopen it from the setting
 
 ### Shared review progress (reviewed tag)
 
-By default, the list of reviewed photos lives only in the browser (localStorage). To share progress
-across devices, or with someone else reviewing the same library, turn on **Mark reviewed photos with
-an Immich tag** in the settings (off by default; tag name `reviewed`, changeable):
+Immich Swipe remembers reviewed photos in the browser (localStorage) and also marks them in Immich with
+the tag `immich-swipe/reviewed`, so your progress is not tied to one browser. The setting **Mark
+reviewed photos with an Immich tag** is on by default; turn it off or change the tag name in the settings.
 
-- Keep, favorite and add to album also add the tag in Immich. Undo removes it again (unless the photo
-  had it before). Delete is unchanged: it moves the photo to the trash.
-- **Tag them** tags the photos already kept in this browser before the setting was on (one-time).
-- The **Not reviewed** filter (Immich v3.2+) shows only timeline photos that are not a favorite, in no
-  album and don't have the tag. It is hidden on older servers.
+- Keep, favorite and add to album add the tag. Undo removes it again (unless the photo had it before).
+  Delete is unchanged: it moves the photo to the trash.
+- Select the **Not reviewed** filter (Immich v3.2+) to skip what you reviewed on another device. It shows
+  only timeline photos that are not a favorite, in no album and don't have the tag. The other filters
+  only skip photos reviewed in this browser. On older servers the filter is hidden; photos are still tagged.
+- **Tag them** in the settings tags the photos already kept in this browser (one-time).
 - The API key needs `tag.read`, `tag.create` and `tag.asset` (see [permissions](#immich-api-key-permissions)).
+  Without them the app says so once and only tracks reviews in the browser.
+
+**One account only:** Immich tags belong to a user. Progress is shared between devices that use the same
+Immich account, not between accounts. Two people reviewing with their own accounts don't see each other's
+progress, and photos a partner shares with you can't be tagged, so they are only tracked in the browser.
 
 Links can open the app with a filter: `https://swipe.example.com/?filter=not-reviewed`
 (also `not-in-album` and `all`). The filter is saved like one picked in the settings.
