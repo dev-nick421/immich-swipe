@@ -14,10 +14,13 @@ defineProps<{
   albums: ImmichAlbum[]
   albumsLoading: boolean
   albumsError: string | null
+  supportsReviewedFilter: boolean
+  taggingKept: boolean
 }>()
 
 const emit = defineEmits<{
   loadAlbums: []
+  tagKept: []
 }>()
 
 const uiStore = useUiStore()
@@ -124,10 +127,13 @@ function confirmResetReviewed() {
     :albums="albums"
     :albums-loading="albumsLoading"
     :albums-error="albumsError"
+    :supports-reviewed-filter="supportsReviewedFilter"
+    :tagging-kept="taggingKept"
     @close="showSettings = false"
     @reset="openResetModal"
     @logout="logout"
     @load-albums="emit('loadAlbums')"
+    @tag-kept="emit('tagKept')"
   />
 
   <BottomSheet :open="showResetModal" title="Reset review history?" size="sm" @close="closeResetModal">

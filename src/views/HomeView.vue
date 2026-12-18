@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useImmich } from '@/composables/useImmich'
 import { useUiStore } from '@/stores/ui'
 import { usePreferencesStore } from '@/stores/preferences'
+import { consumeUrlFilter } from '@/utils/urlFilter'
 import type { ImmichAlbum } from '@/types/immich'
 import AppHeader from '@/components/AppHeader.vue'
 import SwipeCard from '@/components/SwipeCard.vue'
@@ -26,9 +27,18 @@ const {
   undoLastAction,
   fetchAlbums,
   canUndo,
+  ensureServerVersion,
+  supportsReviewedFilter,
+  tagKeptAssets,
 } = useImmich()
 const uiStore = useUiStore()
 const preferencesStore = usePreferencesStore()
+
+// ?filter=... from the URL; applied before the watcher below exists, so it doesn't load twice
+const urlFilter = consumeUrlFilter()
+if (urlFilter) {
+  preferencesStore.setAlbumFilter(urlFilter)
+}
 
 const showAlbumPicker = ref(false)
 const isLoadingAlbums = ref(false)
@@ -126,6 +136,27 @@ async function handleAlbumSelected(album: ImmichAlbum) {
   showAlbumPicker.value = false
 }
 
+// One-time migration of the keep list in this browser to the reviewed tag
+const isTaggingKept = ref(false)
+async function handleTagKept() {
+  if (isTaggingKept.value) return
+  isTaggingKept.value = true
+  try {
+    const { tagged, alreadyTagged, failed, error: tagError } = await tagKeptAssets()
+    const already = alreadyTagged ? `, ${alreadyTagged} already tagged` : ''
+    if (failed) {
+      uiStore.toast(`Tagged ${tagged}${already}, ${failed} failed${tagError ? `: ${tagError}` : ''}`, 'error', 6000)
+    } else {
+      uiStore.toast(`Tagged ${tagged} photos${already}`, 'success', 3000)
+    }
+  } catch (e) {
+    console.error('Failed to tag kept photos:', e)
+    uiStore.toast(`Could not tag kept photos: ${e instanceof Error ? e.message : e}`, 'error', 6000)
+  } finally {
+    isTaggingKept.value = false
+  }
+}
+
 function handleAssignHotkey(key: string, albumId: string | null) {
   if (albumId) {
     preferencesStore.setHotkey(key, albumId)
@@ -144,6 +175,8 @@ watch(
 
 onMounted(() => {
   loadInitialAsset()
+  // Decides whether the settings offer "Not reviewed" (Immich v3.2+)
+  ensureServerVersion()
   window.addEventListener('keydown', handleKeydown)
 })
 
@@ -158,7 +191,10 @@ onUnmounted(() => {
       :albums="albums"
       :albums-loading="isLoadingAlbums"
       :albums-error="albumsError"
+      :supports-reviewed-filter="supportsReviewedFilter"
+      :tagging-kept="isTaggingKept"
       @load-albums="ensureAlbumsLoaded"
+      @tag-kept="handleTagKept"
     />
 
     <!-- Main content -->

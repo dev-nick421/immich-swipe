@@ -30,7 +30,8 @@
 - Wichtige lokale Storage Keys:
   - Auth: `immich-swipe-config` (Server-URL, API Key, `userName`, `source: 'env' | 'manual'`)
   - UI: `immich-swipe-theme`, `immich-swipe-skip-videos`, `immich-swipe-tutorial-seen`
-  - Präferenzen: `immich-swipe-preferences:<server>:<user>` (Reihenfolge, Album-Filter, Album-Hotkeys)
+  - Präferenzen: `immich-swipe-preferences:<server>:<user>` (Reihenfolge, Album-Filter, Album-Hotkeys, Reviewed-Tag `{ enabled, name }`)
+  - URL-Filter: `immich-swipe-url-filter` (sessionStorage, nur bis zum Öffnen des Review-Screens)
   - Stats: `immich-swipe-stats:<server>:<user>` (keep/delete Counter)
   - Review-Cache: `immich-swipe-reviewed:<server>:<user>` (bereits gesehene IDs + keep/delete)
 - Security-Hinweis: `VITE_*` Variablen sind Build-Time und landen im Frontend-Bundle → `VITE_USER_*_API_KEY` nur für private Deployments/Images nutzen (nicht öffentlich publishen).
@@ -62,6 +63,21 @@
   - Alben eines Assets: `GET /albums?assetId=<id>` (#20: Anzeige auf der Karte, Rückfrage vor dem Löschen, Häkchen im Album-Picker)
   - Album-Filter (#20) auf `/search/random` und `/search/metadata`: `isNotInAlbum: true` bzw. `albumIds: [id]`. „In irgendeinem Album“ geht mit den flachen Feldern nicht (`albumIds` = Schnittmenge)
   - Asset in Album: `PUT /albums/<albumId>/assets` mit Body `{ "ids": ["<assetId>"] }`
+- Server-Version: `GET /server/version` → `{ major, minor, patch }` (ohne Berechtigung). Entscheidet, ob „Not reviewed“ angeboten wird.
+- Strukturierter Such-Filter (ab v3.2): `filter` auf `/search/random` und `/search/metadata`. **Nicht mit den (seit v3.2 deprecated) flachen Feldern kombinierbar** (`visibility`, `type`, `isNotInAlbum`, `albumIds`, `order`, `page`, …) → sonst `Validation failed` („Deprecated field … cannot be combined with filter“). `size` bleibt erlaubt.
+  - Metadata mit `filter`: Sortierung über `orderBy: { field: 'fileCreatedAt', direction }`, Paging über `cursor` / `assets.nextCursor` statt `page` / `nextPage`
+  - „Not reviewed“ (`src/utils/reviewedFilter.ts`): `{ visibility: { eq: 'timeline' }, isFavorite: { eq: false }, hasAlbums: { eq: false }, tagIds: { none: [tagId] } }`; ohne Tag-ID (Tag fehlt / kein `tag.read`) ohne `tagIds`. Skip Videos ergänzt `type: { eq: 'IMAGE' }`. Definition stabil halten: externe Tools (z.B. ein Dashboard, das Unreviewed zählt) senden denselben Filter.
+  - Server < v3.2: Option in den Einstellungen ausgeblendet; ist sie trotzdem aktiv (z.B. per URL), fällt die Suche auf „alle“ zurück (Toast).
+- Offset-Paging: `page` und `cursor` sind in Immich beide ein Offset. Fallen Assets aus dem Ergebnis (Trash, Tag, Album, Favorit), rutscht der Rest nach. `noteLeftResults()` zählt sie, `loadChronologicalBatch()` geht entsprechend viele Seiten zurück; neue Aktionen, die Assets aus dem Ergebnis nehmen, dort melden.
+- Reviewed-Tag (standardmäßig an, abschaltbar; Default `immich-swipe/reviewed`):
+  - Tags gehören zum User: kein Abgleich zwischen Accounts. Nur der Besitzer kann ein Asset taggen (Partner-Fotos → `no_permission`, einmaliger Hinweis, nur lokal).
+  - 403 (Berechtigung fehlt) oder 404 → einmaliger Hinweis, danach bis zum Reload bzw. zur Änderung der Tag-Einstellung nur lokales Tracking.
+  - Tag finden: `GET /tags`, Treffer über `value` (voller Pfad, z.B. `reviewed` oder `parent/child`), nicht `name`
+  - Tag anlegen: `PUT /tags` mit `{ "tags": ["<name>"] }` (Upsert, Antwort ist ein Array)
+  - Taggen/Entfernen: `PUT` bzw. `DELETE /tags/<tagId>/assets` mit `{ "ids": [...] }`; Antwort pro ID `{ id, success, error? }`, `error: 'duplicate'` = hatte den Tag schon (dann entfernt Undo ihn nicht)
+  - Keep, Favorit und Add-to-Album taggen; Delete (Swipe links) nicht. Tag-Requests laufen nacheinander (Queue), damit ein Undo das Taggen nicht überholt. Andere Fehler → Toast, das Review zählt trotzdem.
+  - Einmal-Migration „Tag them“: taggt alle IDs der lokalen Keep-Liste (`immich-swipe-reviewed:…`) in Blöcken à 500.
+- URL-Parameter `?filter=not-reviewed|not-in-album|all`: `src/utils/urlFilter.ts` liest ihn in `src/router/index.ts` vor `createRouter()` (der Router liest die Location beim Erstellen, und seine Redirects zu Login/User-Auswahl verwerfen die Query), entfernt ihn aus der Adresszeile und `HomeView` übernimmt ihn als Album-Filter.
 - Papierkorb:
   - Löschen (Trash): `DELETE /assets` mit Body `{ "ids": ["<assetId>"], "force": false }`
   - Restore: `POST /trash/restore/assets` mit Body `{ "ids": ["<assetId>"] }`
@@ -70,7 +86,7 @@
 - Asset Media:
   - Thumbnail: `GET /assets/<assetId>/thumbnail?size=preview|thumbnail`
   - Original: `GET /assets/<assetId>/original`
-- API-Key-Berechtigungen: `user.read`, `asset.read`, `asset.view`, `asset.download`, `asset.delete`, `asset.update`, `album.read`, `albumAsset.create`
+- API-Key-Berechtigungen: `user.read`, `asset.read`, `asset.view`, `asset.download`, `asset.delete`, `asset.update`, `album.read`, `albumAsset.create`; für den Reviewed-Tag zusätzlich `tag.read`, `tag.create`, `tag.asset`
 
 ## Docker/Deployment
 - `docker-compose.yml` baut das Image, veröffentlicht Port `2293:80` und reicht das optionale `IMMICH_URL` als Runtime-Env durch.
@@ -97,10 +113,11 @@
   - `src/router/index.ts` (Guard: Redirects je nach Login/.env-Konfig)
   - `src/stores/auth.ts` (env-Parsing, `localStorage`, URL-Normalisierung)
 - Immich-Integration:
-  - `src/composables/useImmich.ts` (Random/chronologisch inkl. Skip-Videos- und Album-Filter, chronologisches Paging mit geteiltem In-Flight-Request, Alben eines Assets, Delete mit Rückfrage/Restore, Undo zeigt das Asset wieder, Preload, Fehlermeldungen)
+  - `src/composables/useImmich.ts` (Random/chronologisch inkl. Skip-Videos- und Album-Filter, „Not reviewed“ per strukturiertem Filter, Reviewed-Tag inkl. Undo und Einmal-Migration, Server-Version, chronologisches Paging mit geteiltem In-Flight-Request, Alben eines Assets, Delete mit Rückfrage/Restore, Undo zeigt das Asset wieder, Preload, Fehlermeldungen)
   - `src/types/immich.ts` (API-Typen)
+  - `src/utils/reviewedFilter.ts` („Not reviewed“-Filter, Versions-Check), `src/utils/urlFilter.ts` (`?filter=`)
 - Stores:
-  - `src/stores/preferences.ts` (Reihenfolge, Album-Filter, Hotkeys; pro Server/User)
+  - `src/stores/preferences.ts` (Reihenfolge, Album-Filter, Hotkeys, Reviewed-Tag; pro Server/User)
   - `src/stores/reviewed.ts` (Reviewed-Cache; pro Server/User)
   - `src/stores/ui.ts` (Theme, Skip Videos, Tutorial, Toast/Loading, Statistik)
 - Docker/Runtime:
@@ -109,7 +126,7 @@
   - `src/views/HomeView.vue` (Hauptscreen, Keyboard: ←/→ Keep/Delete, ↑ oder Ctrl/⌘+Z = Undo, Enter bestätigt Löschen; Lösch-Rückfrage, Tutorial)
   - `src/components/SwipeCard.vue` (lädt Thumbnail/Video-Original als Blob mit Headern; Videos als `<video autoplay loop controls>`; Info-Zeile unter dem Foto mit Alben + Link „Open in Immich“ als `<a target="_blank">` (#16, #34))
   - `src/components/ActionButtons.vue` (Album, Delete, Favorite, Keep, Undo; Größen per `clamp()` mit px-Grenzen gegen Text-Zoom)
-  - `src/components/AppHeader.vue` + `SettingsSheet.vue` (Statistik, Einstellungen: Reihenfolge, Album-Filter, Skip Videos, Theme, Verlauf zurücksetzen, Logout), `TutorialSheet.vue`, `AlbumPicker.vue`
+  - `src/components/AppHeader.vue` + `SettingsSheet.vue` (Statistik, Einstellungen: Reihenfolge, Album-Filter, Skip Videos, Reviewed-Tag, Theme, Verlauf zurücksetzen, Logout), `TutorialSheet.vue`, `AlbumPicker.vue`
   - Bausteine: `BottomSheet.vue`, `SegmentedControl.vue`, `AuthLayout.vue` (Login/User-Auswahl), `AppLogo.vue`, `ThemeToggle.vue`, `LoadingOverlay.vue`, `ToastNotification.vue`
   - `src/composables/useSwipe.ts` (Touch+Mouse Swipe-Erkennung)
   - `src/style.css` (Design-Tokens, Dark-Mode-Variante, Safe-Area-Utilities, `.viewport-fit` = feste `100dvh`-Ansicht ohne Scrollen)

@@ -53,6 +53,30 @@ describe('preferences store', () => {
     expect(usePreferencesStore().albumFilter).toEqual({ type: 'all' })
   })
 
+  it('turns the reviewed tag on by default and persists changes', async () => {
+    useAuthStore().setConfig('http://server-a', 'key-a', 'Alice')
+    const prefs = usePreferencesStore()
+    expect(prefs.reviewedTag).toEqual({ enabled: true, name: 'immich-swipe/reviewed' })
+
+    prefs.setReviewedTagEnabled(false)
+    prefs.setReviewedTagName('  done  ')
+    prefs.setAlbumFilter({ type: 'not-reviewed' })
+    await nextTick()
+
+    setActivePinia(createPinia())
+    useAuthStore().setConfig('http://server-a', 'key-a', 'Alice')
+    const reloaded = usePreferencesStore()
+    expect(reloaded.reviewedTag).toEqual({ enabled: false, name: 'done' })
+    expect(reloaded.albumFilter).toEqual({ type: 'not-reviewed' })
+
+    // An empty name falls back to the default
+    reloaded.setReviewedTagName('   ')
+    expect(reloaded.reviewedTag.name).toBe('immich-swipe/reviewed')
+    // Immich drops empty path segments, so the lookup by value must not expect them
+    reloaded.setReviewedTagName('/swipe//done/')
+    expect(reloaded.reviewedTag.name).toBe('swipe/done')
+  })
+
   it('switches namespace when user changes', async () => {
     const auth = useAuthStore()
     auth.setConfig('http://server-a', 'key-a', 'Alice')
